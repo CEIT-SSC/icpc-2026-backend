@@ -1,7 +1,9 @@
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
+from rest_framework.test import APIClient
 
 from presentations.models import Course, Registration
 from .models import Payment
@@ -129,6 +131,45 @@ class CoursePaymentLifecycleTests(TestCase):
                 "course_id": self.course.id,
             },
         )
+
+    @override_settings(
+        PAYMENT_START_URL="https://ceit-ssc.ir/payment/start",
+        PAYMENT_CALLBACK_BASE="https://ceit-ssc.ir/payment/acpc/zarinpal/callback",
+    )
+    @patch("payment.services._unverified_list", return_value=[])
+    @patch("payment.services.requests.post")
+    def test_payment_start_returns_ssc_handoff_to_client(self, post, _unverified):
+        authority = "A000000000000000000000000000001"
+        post.return_value.json.return_value = {
+            "data": {"code": 100, "authority": authority}
+        }
+        client = APIClient()
+        client.force_authenticate(self.user)
+
+        response = client.post(
+            f"/api/presentations/me/registrations/{self.registration.pk}/payment/"
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["authority"], authority)
+        link = urlsplit(response.data["payment_link"])
+        self.assertEqual(
+            (link.scheme, link.netloc, link.path),
+            ("https", "ceit-ssc.ir", "/payment/start"),
+        )
+        self.assertEqual(
+            parse_qs(link.query),
+            {"gateway": [f"https://payment.zarinpal.com/pg/StartPay/{authority}"]},
+        )
+        self.assertEqual(
+            post.call_args.kwargs["json"]["callback_url"],
+            "https://ceit-ssc.ir/payment/acpc/zarinpal/callback",
+        )
+        payment = Payment.objects.get(pk=response.data["payment_id"])
+        self.assertEqual(payment.authority, authority)
+        self.assertEqual(payment.status, Payment.Status.PENDING)
+        self.registration.refresh_from_db()
+        self.assertEqual(self.registration.payment_link, response.data["payment_link"])
 
     @patch("presentations.services.send_status_change_email")
     @patch("payment.services._verify_payment")

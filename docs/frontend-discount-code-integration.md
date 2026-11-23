@@ -241,7 +241,7 @@ Example HTTP `201` response:
   "registration_id": 42,
   "payment_id": 91,
   "authority": "A000000000000000000000000000001",
-  "payment_link": "https://payment.zarinpal.com/pg/StartPay/A000000000000000000000000000001",
+  "payment_link": "https://ceit-ssc.ir/payment/start?gateway=https%3A%2F%2Fpayment.zarinpal.com%2Fpg%2FStartPay%2FA000000000000000000000000000001",
   "amount": 449250,
   "currency": "IRT",
   "status": "PENDING"

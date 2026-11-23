@@ -61,10 +61,12 @@ INSTALLED_APPS = [
 ZARINPAL_MERCHANT_ID = env("ZARINPAL_MERCHANT_ID",
                            default="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
 PAYMENT_CURRENCY = env("PAYMENT_CURRENCY", default="IRT")
+PAYMENT_START_URL = env(
+    "PAYMENT_START_URL", default="https://ceit-ssc.ir/payment/start")
 PAYMENT_CALLBACK_BASE = env(
-    "PAYMENT_CALLBACK_BASE", default="https://your-site.com/api/payment/callback/")
+    "PAYMENT_CALLBACK_BASE", default="https://ceit-ssc.ir/payment/acpc/zarinpal/callback")
 PAYMENT_FRONTEND_RETURN = env(
-    "PAYMENT_FRONTEND_RETURN", default="https://your-frontend.example/payresult")
+    "PAYMENT_FRONTEND_RETURN", default="https://aut-icpc.ir/payment/status/")
 
 CELERY_BROKER_URL = env("CELERY_BROKER_URL",
                         default="redis://127.0.0.1:6379/2")

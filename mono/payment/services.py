@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-import requests
+import re
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlencode
+
+import requests
 from django.conf import settings
 from django.db import transaction
 from django.contrib.auth import get_user_model
@@ -32,10 +35,17 @@ class StartPayResult:
 # ---- Helpers ----
 def _callback_url() -> str:
     """
-    Backend callback URL that Zarinpal will redirect the user to.
-    This endpoint should redirect to the frontend (PAYMENT_FRONTEND_RETURN) with ?authority=...
+    Zarinpal's return URL on the registered merchant domain.
     """
     return settings.PAYMENT_CALLBACK_BASE
+
+
+def _payment_start_link(authority: str) -> str:
+    gateway = f"https://payment.zarinpal.com/pg/StartPay/{authority}"
+    start_url = settings.PAYMENT_START_URL.strip()
+    if not start_url:
+        return gateway
+    return f"{start_url}?{urlencode({'gateway': gateway})}"
 
 
 def _unverified_list() -> List[Dict]:
@@ -106,7 +116,7 @@ def initiate_payment_for_target(
     1) Check existing PENDING payments for the user; if any authority is still unverified at the gateway,
        attempt to verify it. If verification succeeds for SAME target, raise conflict.
     2) Create a new Zarinpal request and persist a PENDING Payment with the returned authority.
-    3) Return StartPay URL.
+    3) Return the browser's payment link.
 
     ``target_id`` is stored as a string so each domain can use its native ID.
     """
@@ -216,6 +226,13 @@ def initiate_payment_for_target(
         )
 
     authority = d.get("authority")
+    if not isinstance(authority, str) or not re.fullmatch(r"[A-Za-z0-9]{1,64}", authority):
+        raise CustomAPIException(
+            code=EC.PAY_INIT_FAILED,
+            message="Payment gateway returned an invalid authority",
+            status_code=409,
+        )
+
     pay = Payment.objects.create(
         user=user,
         target_type=target_type,
@@ -227,8 +244,7 @@ def initiate_payment_for_target(
         description=description or "",
         metadata={"fee_type": d.get("fee_type"), "fee": d.get("fee"), **(extra_metadata or {})},
     )
-    startpay_url = f"https://payment.zarinpal.com/pg/StartPay/{authority}"
-    return StartPayResult(url=startpay_url, payment=pay, authority=authority)
+    return StartPayResult(url=_payment_start_link(authority), payment=pay, authority=authority)
 
 
 @transaction.atomic

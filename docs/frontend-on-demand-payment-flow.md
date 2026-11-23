@@ -30,7 +30,7 @@ returns HTTP `201`:
   "registration_id": 42,
   "payment_id": 91,
   "authority": "A000000000000000000000000000001",
-  "payment_link": "https://payment.zarinpal.com/pg/StartPay/A000000000000000000000000000001",
+  "payment_link": "https://ceit-ssc.ir/payment/start?gateway=https%3A%2F%2Fpayment.zarinpal.com%2Fpg%2FStartPay%2FA000000000000000000000000000001",
   "amount": 85000,
   "currency": "IRT",
   "status": "PENDING"
@@ -156,14 +156,15 @@ payment attempt and must represent deliberate user intent.
 
 ### 3. Handle the gateway return
 
-The existing callback contract is unchanged:
-
-1. Zarinpal calls `GET /api/payment/callback/?Authority=...&Status=...` on the
-   backend.
-2. The backend verifies or fails the payment server-side and redirects to the
+1. The browser opens the returned `payment_link` on `ceit-ssc.ir`. That page
+   opens Zarinpal with the merchant domain as the referrer.
+2. Zarinpal returns the browser to `/payment/acpc/zarinpal/callback` on
+   `ceit-ssc.ir`. The SSC frontend forwards `Authority` and `Status` to
+   `/api/payment/callback/` on the ACPC backend.
+3. The backend verifies or fails the payment server-side and redirects to the
    configured frontend payment-result route with lowercase `status` and, when
    available, `authority` query parameters.
-3. If the frontend has an `authority` and an authenticated user, it may call the
+4. If the frontend has an `authority` and an authenticated user, it may call the
    existing idempotent endpoint:
 
 ```http
@@ -173,11 +174,27 @@ Content-Type: application/json
 {"authority": "A000000000000000000000000000001"}
 ```
 
-4. Treat the returned payment `status` as authoritative, then refresh
+5. Treat the returned payment `status` as authoritative, then refresh
    `GET /api/presentations/me/registrations/`.
 
 A successful payment changes the registration to `FINAL`. A definitive failure
 or gateway cancellation changes it to `CANCELLED` and releases its seat.
+
+Deploy the SSC callback route before enabling the ACPC handoff. If either
+deployment sets these variables explicitly, use the following values for
+production.
+
+| Deployment | Setting | Value |
+| --- | --- | --- |
+| ACPC backend | `PAYMENT_START_URL` | `https://ceit-ssc.ir/payment/start` |
+| ACPC backend | `PAYMENT_CALLBACK_BASE` | `https://ceit-ssc.ir/payment/acpc/zarinpal/callback` |
+| ACPC backend | `PAYMENT_FRONTEND_RETURN` | `https://aut-icpc.ir/payment/status/` |
+| SSC frontend | `ACPC_PAYMENT_BACKEND_ORIGIN` | `https://aut-icpc.ir` |
+
+When `PAYMENT_EMAIL_LINK_BASE_URL` is configured for backoffice-approved teams,
+it should resolve to ACPC's `/api/payment/startpay/` endpoint. That endpoint
+issues a fresh payment link through the same SSC handoff. Without that setting,
+new approval emails use the generated payment link directly.
 
 ### 4. Retry behavior
 
