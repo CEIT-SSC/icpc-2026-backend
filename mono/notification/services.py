@@ -8,7 +8,7 @@ from .providers import get_email_provider
 def render_email(template: EmailTemplate, ctx: dict) -> tuple[str, str, str | None]:
     subject = Template(template.subject).render(Context(ctx))
     html = Template(template.html).render(Context(ctx))
-    text = Template(template.text).render(Context(ctx)) if template.text else None
+    text = Template(template.text).render(Context(ctx, autoescape=False)) if template.text else None
     return subject, html, text
 
 

@@ -1,6 +1,7 @@
 import secrets, hmac
 from hashlib import sha256
 from datetime import timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from django.conf import settings
 from django.db import transaction
@@ -122,7 +123,7 @@ def submit_team_request(
         p_email = p.get("email", "")
 
         if p_email:
-            TeamMember.objects.create(
+            member = TeamMember.objects.create(
                 request=tr,
                 user=submitter if (p.get("email", "").lower() == (submitter.email or "").lower()) else None,
                 first_name=p.get("first_name", ""),
@@ -141,6 +142,10 @@ def submit_team_request(
                 approval_status=TeamMember.ApprovalStatus.PENDING if p_email != submitter.email else TeamMember.ApprovalStatus.APPROVED,
             )
             if p_email != submitter.email:
+                approval_page = urlsplit(settings.COMPETITION_APPROVAL_REDIRECT_URL)
+                query = dict(parse_qsl(approval_page.query, keep_blank_values=True))
+                query.update(rid=tr.id, token=token)
+                approval_link = approval_page._replace(query=urlencode(query)).geturl()
                 send_email_with_custom_template(
                     to=p_email,
                     status_code="COMPETITION_MEMBER_APPROVAL",
@@ -148,7 +153,10 @@ def submit_team_request(
                     extra={
                         "competition": competition.name,
                         "team_name": team_name or "",
-                        "approval_link": f"{settings.COMPETITION_APPROVAL_REDIRECT_URL}?rid={tr.id}&token={token}",
+                        "first_name": member.first_name,
+                        "last_name": member.last_name,
+                        "action_link": approval_link,
+                        "approval_link": approval_link,
                     },
                 )
 
