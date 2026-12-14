@@ -23,6 +23,7 @@ from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 from accounts.views_oauth import GithubLoginView, GithubCallbackView
 from acm.views_uploads import UploadView
+from staff.views import StaffListView
 
 
 # Simple healthcheck API. The revision makes stale deployments immediately visible.
@@ -42,6 +43,7 @@ urlpatterns = [
     path("api/presentations/", include("presentations.urls")),
     path("api/competitions/", include("competitions.urls")),
     path("api/payment/", include("payment.urls")),
+    path("api/staff/", StaffListView.as_view(), name="staff-list"),
 
     # healthcheck shit
     path("healthz", healthz),

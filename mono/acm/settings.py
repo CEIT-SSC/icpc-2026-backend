@@ -51,6 +51,7 @@ INSTALLED_APPS = [
     'presentations',
     'competitions',
     'payment',
+    'staff',
 
     # storage / auth helpers
     'storages',

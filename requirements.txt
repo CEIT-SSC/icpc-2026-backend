@@ -34,6 +34,7 @@ jsonschema-specifications==2025.9.1
 kombu==5.5.4
 mysqlclient==2.2.7
 packaging==25.0
+Pillow==13.0.0
 prometheus_client==0.23.1
 prompt_toolkit==3.0.52
 pycparser==2.23
