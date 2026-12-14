@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from typing import Optional, List, Dict, Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import requests
 from django.conf import settings
@@ -19,6 +20,7 @@ from .models import Payment
 from .domain_hooks import on_payment_success, on_payment_failure
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 # ---- Zarinpal endpoints ----
 Z_BASE = "https://payment.zarinpal.com/pg/v4/payment"
@@ -37,7 +39,7 @@ def _callback_url() -> str:
     """
     Zarinpal's return URL on the registered merchant domain.
     """
-    return settings.PAYMENT_CALLBACK_BASE
+    return settings.PAYMENT_CALLBACK_BASE.strip()
 
 
 def _payment_start_link(authority: str) -> str:
@@ -73,7 +75,7 @@ def _request_payment(
     description: str,
     email: str,
     mobile: Optional[str] = None,
-) -> dict:
+) -> requests.Response:
     url = f"{Z_BASE}/request.json"
     payload = {
         "merchant_id": merchant_id,
@@ -83,9 +85,17 @@ def _request_payment(
         "description": description or "ACM purchase",
         "metadata": {"email": email, **({"mobile": mobile} if mobile else {})},
     }
-    r = requests.post(url, json=payload, headers=HEADERS, timeout=20)
-    r.raise_for_status()
-    return r.json()
+    return requests.post(url, json=payload, headers=HEADERS, timeout=20)
+
+
+def _gateway_refusal_code(body: dict) -> int | None:
+    for key in ("errors", "data"):
+        details = body.get(key)
+        if isinstance(details, dict):
+            code = str(details.get("code", ""))
+            if re.fullmatch(r"-?[0-9]{1,5}", code) and int(code) != 100:
+                return int(code)
+    return None
 
 
 def _verify_payment(*, merchant_id: str, amount: int, authority: str) -> dict:
@@ -136,6 +146,23 @@ def initiate_payment_for_target(
             status_code=400,
         )
 
+    callback = urlsplit(_callback_url())
+    start_url = settings.PAYMENT_START_URL.strip()
+    start = urlsplit(start_url)
+    if callback.scheme != "https" or not callback.hostname or (
+        start_url and (start.scheme != "https" or start.hostname != callback.hostname)
+    ):
+        logger.error(
+            "Invalid Zarinpal payment URLs: callback_host=%s start_host=%s",
+            callback.hostname,
+            start.hostname,
+        )
+        raise CustomAPIException(
+            code=EC.PAY_INIT_FAILED,
+            message="Payment callback must use HTTPS and the same domain as the payment start page",
+            status_code=409,
+        )
+
     # Step 1: verify any outstanding PENDING payments present in unVerified list
     pending = list(Payment.objects.select_for_update().filter(user=user, status=Payment.Status.PENDING))
     if pending:
@@ -177,8 +204,9 @@ def initiate_payment_for_target(
                         on_payment_failure(p)
 
     # Step 2: request payment
+    response = None
     try:
-        res = _request_payment(
+        response = _request_payment(
             merchant_id=merchant,
             amount=amount,
             currency=currency,
@@ -186,17 +214,18 @@ def initiate_payment_for_target(
             email=user.email,
             mobile=getattr(user, "phone_number", None),
         )
-    except requests.RequestException as e:
-        Payment.objects.create(
-            user=user,
-            target_type=target_type,
-            target_id=str(target_id),
-            amount=amount,
-            currency=currency,
-            status=Payment.Status.PG_INITIATE_ERROR,
-            zarinpal_message=str(e),
-            description=description or "",
-            metadata={"stage": "request", "exc": str(e), **(extra_metadata or {})},
+        res = response.json()
+        if not isinstance(res, dict):
+            raise ValueError("Invalid Zarinpal response")
+        # Zarinpal can send a structured refusal with a non-2xx HTTP status.
+        refusal = _gateway_refusal_code(res)
+        if refusal is None:
+            response.raise_for_status()
+    except (requests.RequestException, ValueError) as exc:
+        logger.warning(
+            "Zarinpal initiation failed: http_status=%s error_type=%s",
+            response.status_code if response is not None else None,
+            type(exc).__name__,
         )
         raise CustomAPIException(
             code=EC.PAY_INIT_FAILED,
@@ -204,28 +233,20 @@ def initiate_payment_for_target(
             status_code=409,
         )
 
-    d = res.get("data", {}) or {}
-    code = d.get("code")
-    if code != 100:
-        Payment.objects.create(
-            user=user,
-            target_type=target_type,
-            target_id=str(target_id),
-            amount=amount,
-            currency=currency,
-            status=Payment.Status.PG_INITIATE_ERROR,
-            zarinpal_code=str(code),
-            zarinpal_message=d.get("message", "") or "",
-            description=description or "",
-            metadata={"stage": "request", "resp": d, **(extra_metadata or {})},
+    if refusal is not None:
+        logger.warning(
+            "Zarinpal refused payment initiation: http_status=%s provider_code=%s",
+            response.status_code,
+            refusal,
         )
         raise CustomAPIException(
             code=EC.PAY_GATEWAY_REFUSED,
-            message=f"Gateway refused: {d.get('message', '')}",
+            message=f"Gateway refused the payment request (Zarinpal code {refusal})",
             status_code=409,
         )
 
-    authority = d.get("authority")
+    d = res.get("data")
+    authority = d.get("authority") if isinstance(d, dict) and str(d.get("code")) == "100" else None
     if not isinstance(authority, str) or not re.fullmatch(r"[A-Za-z0-9]{1,64}", authority):
         raise CustomAPIException(
             code=EC.PAY_INIT_FAILED,

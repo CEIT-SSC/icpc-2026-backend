@@ -1,10 +1,13 @@
+import json
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import requests
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
+from acm import error_codes as EC
 from presentations.models import Course, Registration
 from .models import Payment
 from .services import (
@@ -100,7 +103,11 @@ class IRTGatewayPayloadTests(TestCase):
         self.assertNotIn("currency", verify_payload)
 
 
-@override_settings(ZARINPAL_MERCHANT_ID="merchant-id")
+@override_settings(
+    ZARINPAL_MERCHANT_ID="merchant-id",
+    PAYMENT_START_URL="https://ceit-ssc.ir/payment/start",
+    PAYMENT_CALLBACK_BASE="https://ceit-ssc.ir/payment/acpc/zarinpal/callback",
+)
 class CoursePaymentLifecycleTests(TestCase):
     def setUp(self):
         self.user = get_user_model().objects.create_user(
@@ -132,10 +139,46 @@ class CoursePaymentLifecycleTests(TestCase):
             },
         )
 
-    @override_settings(
-        PAYMENT_START_URL="https://ceit-ssc.ir/payment/start",
-        PAYMENT_CALLBACK_BASE="https://ceit-ssc.ir/payment/acpc/zarinpal/callback",
-    )
+    @override_settings(PAYMENT_CALLBACK_BASE="https://aut-icpc.ir/api/payment/callback/")
+    @patch("payment.services.requests.post")
+    def test_payment_rejects_an_acpc_callback_with_the_ssc_handoff(self, post):
+        client = APIClient()
+        client.force_authenticate(self.user)
+        with self.assertLogs("payment.services", level="ERROR"):
+            response = client.post(
+                f"/api/presentations/me/registrations/{self.registration.pk}/payment/"
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["errorCode"], EC.PAY_INIT_FAILED)
+        self.assertIn("same domain", response.data["errorMessage"])
+        post.assert_not_called()
+
+    @patch("payment.services._unverified_list", return_value=[])
+    @patch("payment.services.requests.post")
+    def test_payment_reads_a_gateway_refusal_on_http_422(self, post, _unverified):
+        gateway_response = requests.Response()
+        gateway_response.status_code = 422
+        gateway_response._content = json.dumps({
+            "data": [],
+            "errors": {"code": -9, "message": "Gateway validation details"},
+        }).encode()
+        post.return_value = gateway_response
+        client = APIClient()
+        client.force_authenticate(self.user)
+
+        with self.assertLogs("payment.services", level="WARNING") as logs:
+            response = client.post(
+                f"/api/presentations/me/registrations/{self.registration.pk}/payment/"
+            )
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.data["errorCode"], EC.PAY_GATEWAY_REFUSED)
+        self.assertIn("Zarinpal code -9", response.data["errorMessage"])
+        self.assertIn("http_status=422 provider_code=-9", logs.output[0])
+        self.assertNotIn("Gateway validation details", logs.output[0])
+        self.assertEqual(Payment.objects.filter(user=self.user).count(), 1)
+
     @patch("payment.services._unverified_list", return_value=[])
     @patch("payment.services.requests.post")
     def test_payment_start_returns_ssc_handoff_to_client(self, post, _unverified):

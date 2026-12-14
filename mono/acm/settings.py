@@ -58,8 +58,7 @@ INSTALLED_APPS = [
     'rest_framework_simplejwt.token_blacklist',
 ]
 
-ZARINPAL_MERCHANT_ID = env("ZARINPAL_MERCHANT_ID",
-                           default="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+ZARINPAL_MERCHANT_ID = env("ZARINPAL_MERCHANT_ID", default="").strip()
 PAYMENT_CURRENCY = env("PAYMENT_CURRENCY", default="IRT")
 PAYMENT_START_URL = env(
     "PAYMENT_START_URL", default="https://ceit-ssc.ir/payment/start")

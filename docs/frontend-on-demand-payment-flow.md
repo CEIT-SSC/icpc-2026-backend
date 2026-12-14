@@ -88,14 +88,14 @@ pay button.
 
 ## Registration status behavior
 
-| Status | Frontend behavior |
-| --- | --- |
-| `SUBMITTED` | Show a processing state. Do not offer payment. |
-| `RESERVED` | The user is waitlisted and does not hold a seat. Show `waitlist_position`; do not offer payment. |
-| `QUEUED` | Transitional processing state. Do not offer payment yet; refresh registration history. |
-| `APPROVED` | The seat is held and payment is allowed. Show an enabled **Pay now** button even when `payment_link === ""`. |
-| `FINAL` | Payment is complete, or the offering was free. Show the owned/registered state and no pay button. |
-| `REJECTED` | Show `rejection_reason` and no pay button. |
+| Status      | Frontend behavior                                                                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SUBMITTED` | Show a processing state. Do not offer payment.                                                                                                                       |
+| `RESERVED`  | The user is waitlisted and does not hold a seat. Show `waitlist_position`; do not offer payment.                                                                     |
+| `QUEUED`    | Transitional processing state. Do not offer payment yet; refresh registration history.                                                                               |
+| `APPROVED`  | The seat is held and payment is allowed. Show an enabled **Pay now** button even when `payment_link === ""`.                                                         |
+| `FINAL`     | Payment is complete, or the offering was free. Show the owned/registered state and no pay button.                                                                    |
+| `REJECTED`  | Show `rejection_reason` and no pay button.                                                                                                                           |
 | `CANCELLED` | The previous payment failed or was cancelled and its seat was released. A retry may be offered; the backend will reclaim capacity only if it is still fair to do so. |
 
 Free registrations skip payment and become `FINAL` automatically. Waitlist
@@ -135,7 +135,10 @@ const startRegistrationPayment = async (
 };
 
 const payNow = async (registration: Registration) => {
-  if (registration.status !== "APPROVED" && registration.status !== "CANCELLED") {
+  if (
+    registration.status !== "APPROVED" &&
+    registration.status !== "CANCELLED"
+  ) {
     return;
   }
 
@@ -184,12 +187,21 @@ Deploy the SSC callback route before enabling the ACPC handoff. If either
 deployment sets these variables explicitly, use the following values for
 production.
 
-| Deployment | Setting | Value |
-| --- | --- | --- |
-| ACPC backend | `PAYMENT_START_URL` | `https://ceit-ssc.ir/payment/start` |
-| ACPC backend | `PAYMENT_CALLBACK_BASE` | `https://ceit-ssc.ir/payment/acpc/zarinpal/callback` |
-| ACPC backend | `PAYMENT_FRONTEND_RETURN` | `https://aut-icpc.ir/payment/status/` |
-| SSC frontend | `ACPC_PAYMENT_BACKEND_ORIGIN` | `https://aut-icpc.ir` |
+| Deployment   | Setting                       | Value                                                |
+| ------------ | ----------------------------- | ---------------------------------------------------- |
+| ACPC backend | `PAYMENT_START_URL`           | `https://ceit-ssc.ir/payment/start`                  |
+| ACPC backend | `PAYMENT_CALLBACK_BASE`       | `https://ceit-ssc.ir/payment/acpc/zarinpal/callback` |
+| ACPC backend | `PAYMENT_FRONTEND_RETURN`     | `https://aut-icpc.ir/payment/status/`                |
+| SSC frontend | `ACPC_PAYMENT_BACKEND_ORIGIN` | `https://aut-icpc.ir`                                |
+
+The production Docker Compose backend reads `backend.env` from `/srv/stack`.
+After changing payment settings in that file, run
+`docker compose up -d --force-recreate --no-deps backend` from `/srv/stack` so
+the running container receives them. Verified with 49 passing backend tests, 3 skipped, and 5 passing SSC handoff tests. Production settings were checked read-only. The configuration change and a live checkout are still pending.
+
+A gateway refusal includes the numeric
+Zarinpal code in the API response. For request failures, the backend logs the
+upstream HTTP status when available and the exception type.
 
 When `PAYMENT_EMAIL_LINK_BASE_URL` is configured for backoffice-approved teams,
 it should resolve to ACPC's `/api/payment/startpay/` endpoint. That endpoint
@@ -214,15 +226,15 @@ It remains only for compatibility with old payment links.
 
 All API errors use `{ errorCode, errorMessage }`.
 
-| HTTP | `errorCode` | Meaning / frontend action |
-| --- | ---: | --- |
-| `401` | `1002` | Session is missing or expired. Re-authenticate. |
-| `404` | `2202` | The registration does not exist or belongs to another user. Refresh history; do not disclose ownership details. |
-| `409` | `2111` | This status is not eligible for payment (for example `RESERVED`, `FINAL`, or `REJECTED`). Refresh history. |
-| `409` | `2109` | A cancelled registration could not reclaim capacity or waitlist priority. Refresh capacity/history. |
-| `400` | `2204` | The payment merchant is not configured. Show a temporary payment-unavailable message. |
-| `409` | `2200` or `2207` | The gateway could not create the payment. Keep the user on the page and allow a deliberate retry. |
-| `409` | `2205` | A previous payment for this registration was discovered as successful. Refresh registration history instead of starting another payment. |
+| HTTP  |      `errorCode` | Meaning / frontend action                                                                                                                |
+| ----- | ---------------: | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `401` |           `1002` | Session is missing or expired. Re-authenticate.                                                                                          |
+| `404` |           `2202` | The registration does not exist or belongs to another user. Refresh history; do not disclose ownership details.                          |
+| `409` |           `2111` | This status is not eligible for payment (for example `RESERVED`, `FINAL`, or `REJECTED`). Refresh history.                               |
+| `409` |           `2109` | A cancelled registration could not reclaim capacity or waitlist priority. Refresh capacity/history.                                      |
+| `400` |           `2204` | The payment merchant is not configured. Show a temporary payment-unavailable message.                                                    |
+| `409` | `2200` or `2207` | The gateway could not create the payment. Keep the user on the page and allow a deliberate retry.                                        |
+| `409` |           `2205` | A previous payment for this registration was discovered as successful. Refresh registration history instead of starting another payment. |
 
 On any payment-start error, do not mark the registration paid locally and do not
 redirect. Clear the loading state and refetch registration history when the error
