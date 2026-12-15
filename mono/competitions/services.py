@@ -1,4 +1,5 @@
-import secrets, hmac
+import secrets
+import hmac
 from hashlib import sha256
 from datetime import timedelta
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -125,7 +126,8 @@ def submit_team_request(
         if p_email:
             member = TeamMember.objects.create(
                 request=tr,
-                user=submitter if (p.get("email", "").lower() == (submitter.email or "").lower()) else None,
+                user=submitter if (p.get("email", "").lower() == (
+                    submitter.email or "").lower()) else None,
                 first_name=p.get("first_name", ""),
                 last_name=p.get("last_name", ""),
                 email=p.get("email", ""),
@@ -142,10 +144,13 @@ def submit_team_request(
                 approval_status=TeamMember.ApprovalStatus.PENDING if p_email != submitter.email else TeamMember.ApprovalStatus.APPROVED,
             )
             if p_email != submitter.email:
-                approval_page = urlsplit(settings.COMPETITION_APPROVAL_REDIRECT_URL)
-                query = dict(parse_qsl(approval_page.query, keep_blank_values=True))
+                approval_page = urlsplit(
+                    settings.COMPETITION_APPROVAL_REDIRECT_URL)
+                query = dict(
+                    parse_qsl(approval_page.query, keep_blank_values=True))
                 query.update(rid=tr.id, token=token)
-                approval_link = approval_page._replace(query=urlencode(query)).geturl()
+                approval_link = approval_page._replace(
+                    query=urlencode(query)).geturl()
                 send_email_with_custom_template(
                     to=p_email,
                     status_code="COMPETITION_MEMBER_APPROVAL",
@@ -199,7 +204,8 @@ def approve_or_reject_member(*, request_id: int, token: str, accept: bool) -> Te
     )
     member.approval_at = timezone.now()
     member.approval_token_hash = ""
-    member.save(update_fields=["approval_status", "approval_at", "approval_token_hash"])
+    member.save(update_fields=["approval_status",
+                "approval_at", "approval_token_hash"])
 
     # if everyone approved → move to next status
     tr = member.request
@@ -227,7 +233,8 @@ def approve_or_reject_member(*, request_id: int, token: str, accept: bool) -> Te
                 )
             else:
                 from payment.services import initiate_payment_for_target
-                amount = int(tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
+                amount = int(
+                    tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
                 try:
                     result = initiate_payment_for_target(
                         user=tr.submitter,
@@ -298,7 +305,8 @@ def backoffice_approve_request(tr: TeamRequest) -> TeamRequest:
         )
 
     from payment.services import initiate_payment_for_target  # local import
-    amount = int(tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
+    amount = int(
+        tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
     try:
         result = initiate_payment_for_target(
             user=tr.submitter,
@@ -323,7 +331,10 @@ def backoffice_approve_request(tr: TeamRequest) -> TeamRequest:
         to=tr.submitter.email,
         status_code="COMPETITION_REQUEST_PENDING_PAYMENT",
         template="COMPETITION_REQUEST_PENDING_PAYMENT",
-        extra={"link": tr.payment_link},
+        extra={
+            "link": tr.payment_link,
+            "competition": tr.competition.name
+        },
     )
     return tr
 
