@@ -11,7 +11,8 @@ class PaymentSerializer(serializers.ModelSerializer):
 
 
 class StartPaymentSerializer(serializers.Serializer):
-    authority = serializers.CharField()
+    authority = serializers.CharField(required=False)
+    token = serializers.CharField(required=False)
 
     class Meta:
-        fields = ("authority",)
+        fields = ("authority", "token")

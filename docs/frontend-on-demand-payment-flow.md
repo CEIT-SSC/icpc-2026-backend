@@ -203,10 +203,16 @@ A gateway refusal includes the numeric
 Zarinpal code in the API response. For request failures, the backend logs the
 upstream HTTP status when available and the exception type.
 
-When `PAYMENT_EMAIL_LINK_BASE_URL` is configured for backoffice-approved teams,
-it should resolve to ACPC's `/api/payment/startpay/` endpoint. That endpoint
-issues a fresh payment link through the same SSC handoff. Without that setting,
-new approval emails use the generated payment link directly.
+Competition approvals also issue payment links on demand. The email and team
+request contain a signed link to `GET /api/payment/startpay/?token=...`. Set
+`PAYMENT_EMAIL_LINK_BASE_URL=https://aut-icpc.ir/api/payment/startpay/` if
+overriding the default in deployment. Opening that link reconciles previous
+attempts, reuses a still-valid checkout and creates a new authority when prior
+attempts have expired and are confirmed unpaid. A verified payment finalizes
+the team. Opening a paid team's link redirects to its payment result.
+
+Existing email links containing `authority` at the ACPC startpay endpoint still
+work. The team request API also returns renewable links for older unpaid teams.
 
 ### 4. Retry behavior
 

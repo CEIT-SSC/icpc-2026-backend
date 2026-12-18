@@ -2,6 +2,7 @@ import secrets
 import hmac
 from hashlib import sha256
 from datetime import timedelta
+from functools import partial
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from django.conf import settings
@@ -178,6 +179,7 @@ def submit_team_request(
 
 @transaction.atomic
 def approve_or_reject_member(*, request_id: int, token: str, accept: bool) -> TeamMember:
+    tr = TeamRequest.objects.select_for_update().filter(pk=request_id).first()
     try:
         member = TeamMember.objects.select_related("request", "request__competition").get(
             request_id=request_id, approval_token_hash=_hash_token(token)
@@ -208,7 +210,6 @@ def approve_or_reject_member(*, request_id: int, token: str, accept: bool) -> Te
                 "approval_at", "approval_token_hash"])
 
     # if everyone approved → move to next status
-    tr = member.request
     if tr.status == TeamRequest.Status.PENDING_APPROVAL:
         if tr.members.filter(approval_status=TeamMember.ApprovalStatus.REJECTED).exists():
             tr.status = TeamRequest.Status.REJECTED
@@ -232,38 +233,14 @@ def approve_or_reject_member(*, request_id: int, token: str, accept: bool) -> Te
                     extra={"competition": tr.competition.name},
                 )
             else:
-                from payment.services import initiate_payment_for_target
-                amount = int(
-                    tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
-                try:
-                    result = initiate_payment_for_target(
-                        user=tr.submitter,
-                        target_type="COMPETITION",
-                        target_id=tr.id,
-                        amount=amount,
-                        description=f"Competition {tr.competition.name} #{tr.id}",
-                    )
-                except Exception as e:
-                    raise CustomAPIException(
-                        code=EC.COMP_PAYMENT_INIT_FAILED,
-                        message=f"Payment initiate failed: {e}",
-                        status_code=409,
-                    )
-                tr.payment_link = result.url
-                tr.status = TeamRequest.Status.PENDING_PAYMENT
-                tr.save(update_fields=["payment_link", "status"])
-                send_email_with_custom_template(
-                    to=tr.submitter.email,
-                    status_code="COMPETITION_REQUEST_PENDING_PAYMENT",
-                    template="COMPETITION_REQUEST_PENDING_PAYMENT",
-                    extra={"link": tr.payment_link},
-                )
+                _request_team_payment(tr)
 
     return member
 
 
 @transaction.atomic
 def cancel_request(*, tr: TeamRequest, by_user: User):
+    tr = TeamRequest.objects.select_for_update().get(pk=tr.pk)
     if tr.submitter_id != by_user.id:
         raise CustomAPIException(
             code=EC.COMP_ONLY_SUBMITTER_CAN_CANCEL,
@@ -297,6 +274,7 @@ def cancel_request(*, tr: TeamRequest, by_user: User):
 
 @transaction.atomic
 def backoffice_approve_request(tr: TeamRequest) -> TeamRequest:
+    tr = TeamRequest.objects.select_for_update().get(pk=tr.pk)
     if tr.status != TeamRequest.Status.PENDING_INVESTIGATION:
         raise CustomAPIException(
             code=EC.COMP_NOT_IN_INVESTIGATION_STATE,
@@ -304,43 +282,31 @@ def backoffice_approve_request(tr: TeamRequest) -> TeamRequest:
             status_code=409,
         )
 
-    from payment.services import initiate_payment_for_target  # local import
-    amount = int(
-        tr.competition.signup_fee_aut if tr.is_aut else tr.competition.signup_fee_base)
-    try:
-        result = initiate_payment_for_target(
-            user=tr.submitter,
-            target_type="COMPETITION",
-            target_id=tr.id,
-            amount=amount,
-            description=f"Competition {tr.competition.name} #{tr.id}",
-        )
-    except Exception as e:
-        raise CustomAPIException(
-            code=EC.COMP_PAYMENT_INIT_FAILED,
-            message=f"Payment initiate failed: {e}",
-            status_code=409,
-        )
+    return _request_team_payment(tr)
 
-    tr.payment_link = result.url
-    if settings.PAYMENT_EMAIL_LINK_BASE_URL:
-        tr.payment_link = f"{settings.PAYMENT_EMAIL_LINK_BASE_URL}?authority={result.authority}"
+
+def _request_team_payment(tr: TeamRequest) -> TeamRequest:
+    from payment.services import competition_payment_link
+
+    tr.payment_link = competition_payment_link(tr)
     tr.status = TeamRequest.Status.PENDING_PAYMENT
     tr.save(update_fields=["payment_link", "status"])
-    send_email_with_custom_template(
-        to=tr.submitter.email,
-        status_code="COMPETITION_REQUEST_PENDING_PAYMENT",
-        template="COMPETITION_REQUEST_PENDING_PAYMENT",
-        extra={
-            "link": tr.payment_link,
-            "competition": tr.competition.name
-        },
+    transaction.on_commit(
+        partial(
+            send_email_with_custom_template,
+            to=tr.submitter.email,
+            status_code="COMPETITION_REQUEST_PENDING_PAYMENT",
+            template="COMPETITION_REQUEST_PENDING_PAYMENT",
+            extra={"link": tr.payment_link, "competition": tr.competition.name},
+        ),
+        robust=True,
     )
     return tr
 
 
 @transaction.atomic
 def backoffice_reject_request(tr: TeamRequest, reason: str) -> TeamRequest:
+    tr = TeamRequest.objects.select_for_update().get(pk=tr.pk)
     if tr.status not in {TeamRequest.Status.PENDING_INVESTIGATION, TeamRequest.Status.PENDING_APPROVAL}:
         raise CustomAPIException(
             code=EC.COMP_BACKOFFICE_REJECT_INVALID_STATE,
@@ -362,20 +328,30 @@ def backoffice_reject_request(tr: TeamRequest, reason: str) -> TeamRequest:
 
 @transaction.atomic
 def mark_payment_final(tr: TeamRequest) -> TeamRequest:
+    tr = TeamRequest.objects.select_for_update().get(pk=tr.pk)
+    if tr.status == TeamRequest.Status.FINAL:
+        return tr
     tr.status = TeamRequest.Status.FINAL
     tr.save(update_fields=["status"])
     for m in tr.members.all():
-        send_email_with_custom_template(
-            to=m.email,
-            status_code="COMPETITION_REQUEST_FINAL",
-            template="COMPETITION_REQUEST_FINAL",
-            extra={"competition": tr.competition.name},
+        transaction.on_commit(
+            partial(
+                send_email_with_custom_template,
+                to=m.email,
+                status_code="COMPETITION_REQUEST_FINAL",
+                template="COMPETITION_REQUEST_FINAL",
+                extra={"competition": tr.competition.name},
+            ),
+            robust=True,
         )
     return tr
 
 
 @transaction.atomic
 def mark_payment_rejected(tr: TeamRequest) -> TeamRequest:
+    tr = TeamRequest.objects.select_for_update().get(pk=tr.pk)
+    if tr.status != TeamRequest.Status.PENDING_PAYMENT:
+        return tr
     tr.status = TeamRequest.Status.PAYMENT_REJECTED
     tr.save(update_fields=["status"])
     send_email_with_custom_template(

@@ -303,4 +303,5 @@ SKYROOM_ROOMID = env("SKYROOM_ROOMID", default="")
 # Competition
 COMPETITION_APPROVAL_REDIRECT_URL = env(
     "COMPETITION_APPROVAL_REDIRECT_URL", default="https://aut-icpc.ir/idk")
-PAYMENT_EMAIL_LINK_BASE_URL = env("PAYMENT_EMAIL_LINK_BASE_URL", default="")
+PAYMENT_EMAIL_LINK_BASE_URL = env(
+    "PAYMENT_EMAIL_LINK_BASE_URL", default="https://aut-icpc.ir/api/payment/startpay/")

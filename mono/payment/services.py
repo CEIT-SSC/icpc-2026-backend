@@ -5,13 +5,16 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Optional, List, Dict, Any
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 from django.conf import settings
+from django.core import signing
 from django.db import transaction
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 
 from acm.exceptions import CustomAPIException
 from acm import error_codes as EC
@@ -22,6 +25,8 @@ from .domain_hooks import on_payment_success, on_payment_failure
 User = get_user_model()
 logger = logging.getLogger(__name__)
 
+COMPETITION_PAYMENT_SALT = "competition-payment"
+COMPETITION_PAYMENT_LIFETIME = timedelta(minutes=30)
 # ---- Zarinpal endpoints ----
 Z_BASE = "https://payment.zarinpal.com/pg/v4/payment"
 HEADERS = {"accept": "application/json", "content-type": "application/json"}
@@ -48,6 +53,36 @@ def _payment_start_link(authority: str) -> str:
     if not start_url:
         return gateway
     return f"{start_url}?{urlencode({'gateway': gateway})}"
+
+
+def _url_with_params(url: str, **params) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query.update(params)
+    return parts._replace(query=urlencode(query)).geturl()
+
+
+def frontend_return_url(**params) -> str:
+    return _url_with_params(settings.PAYMENT_FRONTEND_RETURN, **params)
+
+
+def competition_payment_link(team) -> str:
+    """Sign the approved fee and team ID for the durable email link."""
+    amount = int(
+        team.competition.signup_fee_aut if team.is_aut else team.competition.signup_fee_base
+    )
+    token = signing.Signer(salt=COMPETITION_PAYMENT_SALT).sign(
+        f"{team.pk}:{amount}:{settings.PAYMENT_CURRENCY}"
+    )
+    base = settings.PAYMENT_EMAIL_LINK_BASE_URL or "https://aut-icpc.ir/api/payment/startpay/"
+    return _url_with_params(base, token=token)
+
+
+def stored_competition_payment_link(team) -> str:
+    """Upgrade links that were stored before competition payments became on demand."""
+    if "token" in dict(parse_qsl(urlsplit(team.payment_link).query)):
+        return team.payment_link
+    return competition_payment_link(team)
 
 
 def _unverified_list() -> List[Dict]:
@@ -123,8 +158,8 @@ def initiate_payment_for_target(
     extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> StartPayResult:
     """
-    1) Check existing PENDING payments for the user; if any authority is still unverified at the gateway,
-       attempt to verify it. If verification succeeds for SAME target, raise conflict.
+    1) Reconcile existing course payments for the user. Competition payments
+       are reconciled under the team lock by the competition start flow.
     2) Create a new Zarinpal request and persist a PENDING Payment with the returned authority.
     3) Return the browser's payment link.
 
@@ -163,8 +198,13 @@ def initiate_payment_for_target(
             status_code=409,
         )
 
-    # Step 1: verify any outstanding PENDING payments present in unVerified list
-    pending = list(Payment.objects.select_for_update().filter(user=user, status=Payment.Status.PENDING))
+    # Course reconciliation excludes competition attempts, which require the
+    # team lock before taking payment locks.
+    pending = []
+    if target_type == Payment.TargetType.COURSE:
+        pending = list(Payment.objects.select_for_update().filter(
+            user=user, status=Payment.Status.PENDING, target_type=Payment.TargetType.COURSE,
+        ))
     if pending:
         authorities_map = {item.get("authority"): item for item in _unverified_list()}
         for p in pending:
@@ -268,6 +308,15 @@ def initiate_payment_for_target(
     return StartPayResult(url=_payment_start_link(authority), payment=pay, authority=authority)
 
 
+def _lock_payment(queryset) -> Payment:
+    payment = queryset.get()
+    if payment.target_type == Payment.TargetType.COMPETITION:
+        from competitions.models import TeamRequest
+
+        TeamRequest.objects.select_for_update().get(pk=payment.target_id)
+    return queryset.select_for_update().get()
+
+
 @transaction.atomic
 def verify_by_authority(*, user: User, authority: str) -> Payment:
     """
@@ -284,7 +333,7 @@ def verify_by_authority(*, user: User, authority: str) -> Payment:
         )
 
     try:
-        p = Payment.objects.select_for_update().get(user=user, authority=authority)
+        p = _lock_payment(Payment.objects.filter(user=user, authority=authority))
     except Payment.DoesNotExist:
         raise CustomAPIException(
             code=EC.PAY_NOT_FOUND_FOR_USER,
@@ -299,13 +348,16 @@ def verify_by_authority(*, user: User, authority: str) -> Payment:
 def process_gateway_callback(*, authority: str, gateway_status: str) -> Payment:
     """Process Zarinpal's server callback without relying on frontend authentication."""
     try:
-        p = Payment.objects.select_for_update().get(authority=authority)
+        p = _lock_payment(Payment.objects.filter(authority=authority))
     except Payment.DoesNotExist:
         raise CustomAPIException(
             code=EC.PAY_NOT_FOUND_FOR_USER,
             message="Payment not found for this authority",
             status_code=404,
         )
+
+    if p.target_type == Payment.TargetType.COMPETITION and gateway_status.upper() == "OK":
+        return _verify_competition_payment(p)
 
     if p.status != Payment.Status.PENDING:
         return p
@@ -323,6 +375,9 @@ def process_gateway_callback(*, authority: str, gateway_status: str) -> Payment:
 
 def _verify_pending_payment(p: Payment) -> Payment:
     """Verify and finalize a locked pending payment."""
+    if p.target_type == Payment.TargetType.COMPETITION:
+        return _verify_competition_payment(p)
+
     if p.status != Payment.Status.PENDING:
         # Already processed; return as-is
         return p
@@ -362,13 +417,170 @@ def _verify_pending_payment(p: Payment) -> Payment:
 
     return p
 
-def startpay(authority: str) -> str:
+def _verify_competition_payment(p: Payment, *, renewing: bool = False) -> Payment:
+    """Reconcile a competition attempt, including a delayed successful callback."""
+    if p.status == Payment.Status.SUCCESSFUL:
+        return p
+    try:
+        res = _verify_payment(
+            merchant_id=settings.ZARINPAL_MERCHANT_ID,
+            amount=p.amount,
+            authority=p.authority,
+        )
+    except requests.HTTPError as exc:
+        if exc.response is None:
+            return p
+        try:
+            res = exc.response.json()
+        except ValueError:
+            return p
+    except (requests.RequestException, ValueError):
+        return p
+
+    if not isinstance(res, dict):
+        return p
+    data = res.get("data")
+    data = data if isinstance(data, dict) else {}
+    code = str(data.get("code", ""))
+    if code in ("100", "101"):
+        p.status = Payment.Status.SUCCESSFUL
+        p.ref_id = str(data.get("ref_id") or "")
+        p.card_pan = str(data.get("card_pan") or "")
+        p.card_hash = str(data.get("card_hash") or "")
+        p.zarinpal_code = code
+        p.zarinpal_message = str(data.get("message") or "")[:200]
+        p.save()
+        on_payment_success(p)
+        return p
+
+    refusal = _gateway_refusal_code(res)
+    # An unpaid, still-valid authority may be reused. Unknown errors are
+    # inconclusive, so keep the attempt available for later verification.
+    if refusal in (-21, -22, -51, -54, -55) and (
+        not renewing or _competition_attempt_expired(p)
+    ):
+        was_pending = p.status == Payment.Status.PENDING
+        p.status = Payment.Status.FAILED
+        p.zarinpal_code = str(refusal)
+        p.save(update_fields=["status", "zarinpal_code", "updated_at"])
+        if was_pending and not renewing:
+            on_payment_failure(p)
+    return p
+
+
+def _competition_attempt_expired(payment: Payment) -> bool:
+    return payment.created_at + COMPETITION_PAYMENT_LIFETIME <= timezone.now()
+
+
+@transaction.atomic
+def _start_competition_payment(*, team_id: int, amount: int, currency: str) -> str:
+    from competitions.models import TeamRequest
+    from competitions.services import mark_payment_final, participant_has_active_membership
+
+    team = TeamRequest.objects.select_for_update().filter(pk=team_id).first()
+    if team is None:
+        raise CustomAPIException(code=EC.PAY_NOT_FOUND_FOR_USER, message="Team not found", status_code=404)
+
+    attempts = Payment.objects.select_for_update().filter(
+        user_id=team.submitter_id,
+        target_type=Payment.TargetType.COMPETITION,
+        target_id=str(team.pk),
+    )
+    successful = attempts.filter(status=Payment.Status.SUCCESSFUL).first()
+    if successful:
+        mark_payment_final(team)
+        return frontend_return_url(authority=successful.authority, status="successful")
+    if team.status == TeamRequest.Status.FINAL:
+        raise CustomAPIException(code=EC.PAY_EXISTING_SUCCESS, message="Team is already paid", status_code=409)
+    if team.status not in (TeamRequest.Status.PENDING_PAYMENT, TeamRequest.Status.PAYMENT_REJECTED):
+        raise CustomAPIException(code=EC.COMP_PAYMENT_INIT_FAILED, message="Team is not eligible for payment", status_code=409)
+    if team.status == TeamRequest.Status.PAYMENT_REJECTED and any(
+        participant_has_active_membership(team.competition, email)
+        for email in team.members.values_list("email", flat=True)
+    ):
+        raise CustomAPIException(
+            code=EC.COMP_PAYMENT_INIT_FAILED,
+            message="A team member already belongs to another active team",
+            status_code=409,
+        )
+
+    # Preserve the amount of an existing approved purchase, including old emails.
+    original = attempts.order_by("pk").first()
+    if original:
+        amount, currency = original.amount, original.currency
+
+    active = None
+    unresolved = False
+    for payment in attempts.filter(
+        status__in=(Payment.Status.PENDING, Payment.Status.FAILED)
+    ).exclude(authority="").order_by("-pk"):
+        if (
+            payment.status == Payment.Status.FAILED
+            and _competition_attempt_expired(payment)
+            and payment.updated_at >= payment.created_at + COMPETITION_PAYMENT_LIFETIME
+            and payment.zarinpal_code in ("-21", "-22", "-51", "-54", "-55")
+        ):
+            continue
+        # Older failed callbacks may have arrived before the actual payment.
+        payment.status = Payment.Status.PENDING
+        payment = _verify_competition_payment(payment, renewing=True)
+        if payment.status == Payment.Status.SUCCESSFUL:
+            return frontend_return_url(authority=payment.authority, status="successful")
+        if payment.status == Payment.Status.PENDING:
+            if _competition_attempt_expired(payment):
+                unresolved = True
+            elif active is None:
+                active = payment
+
+    if unresolved:
+        raise CustomAPIException(
+            code=EC.PAY_VERIFY_FAILED,
+            message="Previous payment could not be verified. Please retry shortly.",
+            status_code=409,
+        )
+    if active:
+        active.save(update_fields=["status", "updated_at"])
+        if team.status != TeamRequest.Status.PENDING_PAYMENT:
+            team.status = TeamRequest.Status.PENDING_PAYMENT
+            team.save(update_fields=["status"])
+        return _payment_start_link(active.authority)
+
+    result = initiate_payment_for_target(
+        user=team.submitter,
+        target_type=Payment.TargetType.COMPETITION,
+        target_id=str(team.pk),
+        amount=amount,
+        currency=currency,
+        description=f"Competition {team.competition.name} #{team.pk}",
+    )
+    team.status = TeamRequest.Status.PENDING_PAYMENT
+    team.save(update_fields=["status"])
+    return result.url
+
+
+def startpay(authority: str | None = None, *, token: str | None = None) -> str:
+    if token:
+        try:
+            team_id, amount, currency = signing.Signer(salt=COMPETITION_PAYMENT_SALT).unsign(token).split(":")
+            team_id, amount = int(team_id), int(amount)
+        except (signing.BadSignature, ValueError):
+            raise CustomAPIException(code=EC.PAY_NOT_FOUND_FOR_USER, message="Invalid payment link", status_code=404)
+        return _start_competition_payment(team_id=team_id, amount=amount, currency=currency)
+
+    if not authority:
+        raise CustomAPIException(code=EC.PAY_NOT_FOUND_FOR_USER, message="Invalid payment link", status_code=404)
     current_payment = Payment.objects.filter(authority=authority).last()
     if not current_payment:
         raise CustomAPIException(
             code=EC.PAY_NOT_FOUND_FOR_USER,
             message="Payment not found for this user/authority",
             status_code=404)
+    if current_payment.target_type == Payment.TargetType.COMPETITION:
+        return _start_competition_payment(
+            team_id=int(current_payment.target_id),
+            amount=current_payment.amount,
+            currency=current_payment.currency,
+        )
     try:
         if current_payment.target_type == Payment.TargetType.COURSE:
             from presentations.services import initiate_registration_payment
@@ -380,19 +592,10 @@ def startpay(authority: str) -> str:
             )
             return result.url
 
-        new_payment = initiate_payment_for_target(
-            user=current_payment.user,
-            target_type=current_payment.target_type,
-            target_id=current_payment.target_id,
-            amount=current_payment.amount,
-            currency=current_payment.currency,
-            description=current_payment.description,
-            extra_metadata=current_payment.metadata,
-        )
     except Exception as e:
         raise CustomAPIException(
             message=f"Failed to initiate payment: {e}",
             code=EC.COMP_PAYMENT_INIT_FAILED,
             status_code=409
         )
-    return new_payment.url
+    raise CustomAPIException(code=EC.PAY_NOT_FOUND_FOR_USER, message="Invalid payment target", status_code=404)

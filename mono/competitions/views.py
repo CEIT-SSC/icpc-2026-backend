@@ -48,7 +48,7 @@ class MyTeamRequestsView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return TeamRequest.objects.filter(submitter=self.request.user).prefetch_related("members")
+        return TeamRequest.objects.filter(submitter=self.request.user).select_related("competition").prefetch_related("members")
 
     @extend_schema(
         responses={200: TeamRequestSerializer(many=True)},

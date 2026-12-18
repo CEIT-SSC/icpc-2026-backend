@@ -12,7 +12,6 @@ def _registration_id(payment: Payment) -> int | None:
 
 def on_payment_success(payment: Payment):
     if payment.target_type == Payment.TargetType.COMPETITION:
-        # TODO: Fix this
         from competitions.models import TeamRequest
         from competitions.services import mark_payment_final
         tr = TeamRequest.objects.get(id=payment.target_id)
@@ -37,7 +36,13 @@ def on_payment_failure(payment: Payment):
         from competitions.models import TeamRequest
         from competitions.services import mark_payment_rejected
         tr = TeamRequest.objects.get(id=payment.target_id)
-        mark_payment_rejected(tr)
+        if not Payment.objects.filter(
+            user_id=payment.user_id,
+            target_type=Payment.TargetType.COMPETITION,
+            target_id=payment.target_id,
+            status__in=(Payment.Status.PENDING, Payment.Status.SUCCESSFUL),
+        ).exclude(pk=payment.pk).exists():
+            mark_payment_rejected(tr)
     elif payment.target_type == Payment.TargetType.COURSE:
         from presentations.services import cancel_registration_for_failed_payment
 

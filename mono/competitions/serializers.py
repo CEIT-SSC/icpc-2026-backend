@@ -44,6 +44,15 @@ class TeamMemberSerializer(serializers.ModelSerializer):
 
 class TeamRequestSerializer(serializers.ModelSerializer):
     members = TeamMemberSerializer(many=True, read_only=True)
+    payment_link = serializers.SerializerMethodField()
+
+    def get_payment_link(self, obj):
+        if obj.status in (TeamRequest.Status.PENDING_PAYMENT, TeamRequest.Status.PAYMENT_REJECTED):
+            from payment.services import stored_competition_payment_link
+
+            return stored_competition_payment_link(obj)
+        return ""
+
     class Meta:
         model = TeamRequest
         fields = ("id","competition","team_name","status","payment_link","created_at","members")
